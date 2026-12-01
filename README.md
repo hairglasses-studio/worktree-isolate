@@ -1,5 +1,7 @@
 # worktree-isolate
 
+[![ci](https://github.com/hairglasses-studio/worktree-isolate/actions/workflows/ci.yml/badge.svg)](https://github.com/hairglasses-studio/worktree-isolate/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/hairglasses-studio/worktree-isolate.svg)](https://pkg.go.dev/github.com/hairglasses-studio/worktree-isolate) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Git worktree lifecycle management for fleets of parallel agents — create,
 list, and remove worktrees; merge changes back with conflict reporting and an
 approval gate; and derive **collision-free ports, database names, and temp
@@ -125,6 +127,30 @@ go test -race ./...
 
 Tests shell out to a real `git` binary and create real repositories under
 `t.TempDir()`; no network access or external services are required.
+
+## Status
+
+No tagged releases yet. The API may change before v1.0.
+
+## Related
+
+Part of a set of small Go packages for running fleets of coding agents:
+
+- [mcp-gateway](https://github.com/hairglasses-studio/mcp-gateway): JSON-RPC reverse proxy for MCP servers
+- [hook-runner](https://github.com/hairglasses-studio/hook-runner): governed hook execution for agent tool use
+- [agent-patterns](https://github.com/hairglasses-studio/agent-patterns): multi-agent coordination primitives
+- [durable-recovery](https://github.com/hairglasses-studio/durable-recovery): crash recovery and resume for agent sessions
+- [leasequeue](https://github.com/hairglasses-studio/leasequeue): crash-safe work leases with fencing tokens
+- [agentloop](https://github.com/hairglasses-studio/agentloop): guarded control loop with budget enforcement
+- [agent-consensus](https://github.com/hairglasses-studio/agent-consensus): quorum before an agent acts
+- [provider-quota](https://github.com/hairglasses-studio/provider-quota): LLM rate-limit headroom signal
+- [provider-shim](https://github.com/hairglasses-studio/provider-shim): one interface over the Claude, Codex and Gemini CLIs
+- [browserctl](https://github.com/hairglasses-studio/browserctl): Chrome DevTools Protocol reliability facade
+- [syspressure](https://github.com/hairglasses-studio/syspressure): system pressure classifier
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
