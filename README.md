@@ -4,9 +4,10 @@
 
 Git worktree lifecycle management for fleets of parallel agents — create,
 list, and remove worktrees; merge changes back with conflict reporting and an
-approval gate; and derive **collision-free ports, database names, and temp
-directories per branch** so N agents running concurrently never fight over the
-same runtime resources.
+approval gate; and derive **deterministic ports, database names, and temp
+directories per branch** so N agents running concurrently rarely fight over
+the same runtime resources (ports are hashed into 2000 slots, so two branches
+can collide; see Guarantees and non-goals).
 
 ```go
 import "github.com/hairglasses-studio/worktree-isolate"
@@ -28,7 +29,8 @@ repository in parallel hits two recurring problems:
 
 `worktree-isolate` solves both with a small, dependency-free API: worktree
 CRUD backed by the `git` CLI, and a deterministic FNV-hash of the branch name
-that maps to a unique port/DB-name/temp-dir tuple — no coordinator required,
+that maps to a port/DB-name/temp-dir tuple (port from 2000 slots, so a clash
+is possible) — no coordinator required,
 and the same branch always gets the same resources (useful for resuming a
 crashed run).
 
@@ -219,11 +221,28 @@ Each guarantee names the test that proves it.
   `TestPrecheckParallelBranchDivergenceAllowsAheadOnly` (`preflight_test.go`).
 - Worktrees can be created, listed and removed through the package:
   `TestCreateWorktreeListRemoveLifecycle` (`worktree_test.go`).
-- Non-goal: ports are hashed, not reserved. Two branches can share one, and
-  with 2000 slots a clash among about 50 concurrent branches is as likely as
-  not. Nothing checks that a port is free unless you pass a probe.
+- Non-goal: ports are hashed, not reserved. The port is `19000 + hash % 2000`,
+  so there are 2000 slots, and two branches can get the same one. A clash is
+  not detected: `WithResourceProfile` neither checks that a port is free nor
+  looks at other branches, and the two agents will both try to bind it. With
+  2000 slots a clash among about 50 concurrent branches is as likely as not.
+  The only mitigation is `ResourceProfileWithProbe` with a probe you supply,
+  which skips a port the probe reports taken; it cannot see a port another
+  agent has chosen but not yet bound. The database name (sanitized branch name
+  plus 16 bits of the hash) and the temp directory (sanitized branch name plus
+  the full 32-bit hash) can clash far less often, but they are hashes too and
+  are not checked either.
 - Non-goal: no locking between agents and no protection of the shared object
   database; past a handful of worktrees use `CreateShallowClone`.
+
+Behaviour without a dedicated test (read from the code, not proven by a test):
+
+- A conflicting merge with `WithSquash`: the code runs `git merge --abort`
+  afterwards, and a squash merge may leave no merge state for that to undo.
+  Check the target branch after a conflicting squash.
+- `CreateShallowClone` giving each clone its own object store and rerere
+  state: its test only creates the clone.
+- The `gitutil` helpers beyond what the merge-back and preflight tests use.
 
 ## Where this fits
 
