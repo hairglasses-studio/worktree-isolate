@@ -4,9 +4,10 @@
 
 Git worktree lifecycle management for fleets of parallel agents — create,
 list, and remove worktrees; merge changes back with conflict reporting and an
-approval gate; and derive **collision-free ports, database names, and temp
-directories per branch** so N agents running concurrently never fight over the
-same runtime resources.
+approval gate; and derive **deterministic ports, database names, and temp
+directories per branch** so N agents running concurrently rarely fight over
+the same runtime resources (ports are hashed into 2000 slots, so two branches
+can collide; see Guarantees and non-goals).
 
 ```go
 import "github.com/hairglasses-studio/worktree-isolate"
@@ -28,7 +29,8 @@ repository in parallel hits two recurring problems:
 
 `worktree-isolate` solves both with a small, dependency-free API: worktree
 CRUD backed by the `git` CLI, and a deterministic FNV-hash of the branch name
-that maps to a unique port/DB-name/temp-dir tuple — no coordinator required,
+that maps to a port/DB-name/temp-dir tuple (port from 2000 slots, so a clash
+is possible) — no coordinator required,
 and the same branch always gets the same resources (useful for resuming a
 crashed run).
 
@@ -67,6 +69,48 @@ crashed run).
   gets slow with hundreds of worktrees and is often called every loop
   iteration across many agents).
 
+## How it works
+
+```mermaid
+flowchart LR
+    PF["PrecheckParallelBranchDivergence"] --> CW["CreateWorktree: git worktree add"]
+    CW --> RP["WithResourceProfile: FNV-1a of branch gives port, db, tmpdir"]
+    RP --> W["agent works in wt.Path"]
+    W --> CM["gitutil.CommitOnFeatBranch"]
+    CM --> AP{"WithPreMergeApproval"}
+    AP -- "refused" --> STOP["error, repo untouched"]
+    AP -- "ok" --> MB["MergeBackFn: checkout target, merge --no-commit"]
+    MB -- "conflict" --> AB["merge --abort, ConflictFiles returned"]
+    MB -- "clean" --> CO["commit"]
+    CO --> RM["RemoveWorktree"]
+```
+
+Worktree CRUD (`worktree.go`) wraps `git worktree` through
+`gitutil.RunGit`. The runtime resources come from one pure function,
+`WithResourceProfile` (`resource_profile.go`): the 32-bit FNV-1a hash of the
+branch name picks a port in `[19000, 21000)`, a database name
+`wti_<branch>_<4 hex>` and a temp directory under `os.TempDir()`. The same
+branch always maps to the same profile, with no coordinator and no shared
+state. Because there are only 2000 ports, two branches can hash to the same
+one; `ResourceProfileWithProbe` takes a caller-supplied `isFree` predicate
+and walks forward to the next free port.
+
+`MergeBackFn` (`mergeback.go`) runs in a fixed order. It reads the worktree
+branch, returns early with only a conflict check if `WithDryRun` is set,
+then calls the `WithPreMergeApproval` hook before any repository change, so a
+refusal returns an error with the repository untouched. Next it checks out
+the target branch in the main repository (`wt.RepoPath`) and runs
+`git merge --no-commit --no-ff`, or `--squash` with `WithSquash`. If git
+reports conflicts, it runs `git merge --abort` and returns
+`Success == false` with `ConflictFiles`; any other failure is an error. A
+clean merge is committed. Note that this switches the main checkout to the
+target branch.
+
+`PrecheckParallelBranchDivergence` (`preflight.go`) runs before a wave of
+work: it blocks a branch that has diverged from its upstream, optionally one
+that is behind, and allows one that is only ahead or has no remote. The git
+calls go through an injectable `BranchDivergenceRunner`.
+
 ## Install
 
 ```sh
@@ -77,9 +121,32 @@ Requires Go 1.26+ and a `git` binary on `$PATH`.
 
 ## Quick start
 
-See [`example/main.go`](example/main.go) for a complete, runnable walkthrough
-(`go run ./example`): create a worktree, derive its resource profile, make and
-commit a change, squash-merge it back through an approval gate, and clean up.
+From a fresh clone, with Go and git installed:
+
+```sh
+git clone https://github.com/hairglasses-studio/worktree-isolate
+cd worktree-isolate
+go run ./example
+```
+
+[`example/main.go`](example/main.go) builds a scratch repository under the
+system temp directory, creates a worktree, derives its resource profile,
+commits a change, squash-merges it back through an approval gate, and cleans
+up. Output from a real run (temp paths and the default branch name differ per
+machine):
+
+```text
+base repo: /tmp/worktree-isolate-example-3948333068/repo (branch "master")
+worktree:  /tmp/worktree-isolate-example-3948333068/repo-feature/hello (branch "feature/hello", base "master")
+resources: port=20942 db=wti_feature_hello_ca26 tmpdir=/tmp/wti-wt-feature_hello-61d7ca26
+env:       [WTI_PORT=20942 WTI_DB=wti_feature_hello_ca26 WTI_TMPDIR=/tmp/wti-wt-feature_hello-61d7ca26]
+committed: true
+approval requested: merge branch "feature/hello" into "master" -> approved
+merge:     success=true merged=[hello.txt] conflicts=[]
+worktree removed
+```
+
+The snippet below shows the same calls in your own code.
 
 ```go
 ctx := context.Background()
@@ -127,6 +194,68 @@ go test -race ./...
 
 Tests shell out to a real `git` binary and create real repositories under
 `t.TempDir()`; no network access or external services are required.
+
+## Guarantees and non-goals
+
+Each guarantee names the test that proves it.
+
+- The same branch always gets the same port, database name and temp
+  directory, and different branches get different profiles:
+  `TestWithResourceProfile_Deterministic`,
+  `TestWithResourceProfile_DistinctBranchesDiffer` (`resource_profile_test.go`).
+- A taken port is skipped when a probe is given, and a nil probe returns the
+  hashed profile: `TestResourceProfileWithProbe_AvoidsTakenPort`,
+  `TestResourceProfileWithProbe_NilPredicateReturnsBase`.
+- A refused pre-merge approval returns the refusal and leaves the target
+  branch without the change: `TestMergeBackFnPreMergeApprovalRefused`
+  (`mergeback_test.go`).
+- A conflicting merge returns the conflicting files and leaves no merge in
+  progress: `TestMergeBackFnConflictDetection`. A dry run reports conflicts
+  without merging: `TestMergeBackFnWithDryRun`, `TestMergeBackFnDryRunWithConflicts`.
+- Clean and squash merges succeed: `TestMergeBackFnCleanMerge`,
+  `TestMergeBackFnWithSquash`.
+- A diverged branch is blocked, a behind branch is blocked when requested,
+  and an ahead-only branch is allowed:
+  `TestPrecheckParallelBranchDivergenceBlocksDivergedBranch`,
+  `TestPrecheckParallelBranchDivergenceBlocksBehindWhenRequested`,
+  `TestPrecheckParallelBranchDivergenceAllowsAheadOnly` (`preflight_test.go`).
+- Worktrees can be created, listed and removed through the package:
+  `TestCreateWorktreeListRemoveLifecycle` (`worktree_test.go`).
+- Non-goal: ports are hashed, not reserved. The port is `19000 + hash % 2000`,
+  so there are 2000 slots, and two branches can get the same one. A clash is
+  not detected: `WithResourceProfile` neither checks that a port is free nor
+  looks at other branches, and the two agents will both try to bind it. With
+  2000 slots a clash among about 50 concurrent branches is as likely as not.
+  The only mitigation is `ResourceProfileWithProbe` with a probe you supply,
+  which skips a port the probe reports taken; it cannot see a port another
+  agent has chosen but not yet bound. The database name (sanitized branch name
+  plus 16 bits of the hash) and the temp directory (sanitized branch name plus
+  the full 32-bit hash) can clash far less often, but they are hashes too and
+  are not checked either.
+- Non-goal: no locking between agents and no protection of the shared object
+  database; past a handful of worktrees use `CreateShallowClone`.
+
+Behaviour without a dedicated test (read from the code, not proven by a test):
+
+- A conflicting merge with `WithSquash`: the code runs `git merge --abort`
+  afterwards, and a squash merge may leave no merge state for that to undo.
+  Check the target branch after a conflicting squash.
+- `CreateShallowClone` giving each clone its own object store and rerere
+  state: its test only creates the clone.
+- The `gitutil` helpers beyond what the merge-back and preflight tests use.
+
+## Where this fits
+
+Parallel coding agents need their own working copies, their own ports and
+databases, and a controlled path back into the main branch. This package
+gives each agent a worktree and a deterministic resource profile, and puts a
+conflict report and an approval hook in front of the merge. It pairs with
+[leasequeue](https://github.com/hairglasses-studio/leasequeue) (who may work
+on which item),
+[agent-consensus](https://github.com/hairglasses-studio/agent-consensus)
+(quorum before a merge) and
+[durable-recovery](https://github.com/hairglasses-studio/durable-recovery)
+(resuming an agent in its worktree after a crash).
 
 ## Status
 
